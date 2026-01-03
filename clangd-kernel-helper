@@ -1,0 +1,676 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+"""
+===============================================================================
+自动生成 compile_commands.json 脚本 - 为 clangd 提供代码智能支持
+===============================================================================
+
+此脚本用于生成 compile_commands.json 文件，使 clangd 能够为 Linux 内核驱动代码
+提供完整的代码智能功能，包括：
+  - 代码补全 (自动提示函数、结构体成员等)
+  - 跳转到定义 (F12)
+  - 查找引用
+  - 悬停显示文档
+  - 语法检查和诊断
+
+功能:
+  1. 自动从 autoconf.h 提取所有 CONFIG_* 宏定义 (947+ 个)
+  2. 自动扫描内核已编译的所有 .c 文件
+  3. 如果内核没有 compile_commands.json，自动从 .cmd 文件生成
+  4. 修复路径问题，确保 clangd 能正确解析
+  5. 合并驱动和内核的编译命令
+
+===============================================================================
+第一部分: VSCode / Cursor 安装 clangd 扩展
+===============================================================================
+
+步骤:
+  1. 打开 VSCode 或 Cursor
+  2. 按 Ctrl+Shift+X 打开扩展市场
+  3. 搜索 "clangd"
+  4. 安装由 LLVM 提供的 "clangd" 扩展 (作者: LLVM)
+  5. 重启编辑器
+
+注意:
+  - 如果已安装 Microsoft C/C++ 扩展，建议禁用它以避免冲突
+  - clangd 的代码分析能力比 Microsoft C/C++ 更强，尤其是对内核代码
+
+===============================================================================
+第二部分: 安装 clangd 服务端
+===============================================================================
+
+clangd 扩展需要系统安装 clangd 服务程序:
+
+Ubuntu/Debian:
+  sudo apt update
+  sudo apt install clangd
+  # 或安装特定版本 (推荐 clangd-15 或更高):
+  sudo apt install clangd-15
+  sudo update-alternatives --install /usr/bin/clangd clangd /usr/bin/clangd-15 100
+
+Fedora/RHEL:
+  sudo dnf install clang-tools-extra
+
+Arch Linux:
+  sudo pacman -S clang
+
+macOS (Homebrew):
+  brew install llvm
+  # 添加到 PATH: export PATH="/usr/local/opt/llvm/bin:$PATH"
+
+验证安装:
+  clangd --version
+  # 应输出类似: clangd version 15.0.0
+
+===============================================================================
+第三部分: clangd 配置 (在项目根目录创建 .clangd 文件)
+===============================================================================
+
+在驱动项目根目录创建 .clangd 配置文件:
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ # .clangd 配置文件                                                          │
+│                                                                             │
+│ CompileFlags:                                                               │
+│   Add:                                                                      │
+│     # 忽略一些 GCC 特有的警告和编译选项 (clang 不支持)                         │
+│     - "-Wno-unknown-warning-option"                                         │
+│     - "-Wno-unused-command-line-argument"                                   │
+│   Remove:                                                                   │
+│     # 移除 clang 不支持的 GCC 特有选项                                        │
+│     - "-mno-thumb-interwork"                                                │
+│     - "-fno-allow-store-data-races"                                         │
+│     - "-fconserve-stack"                                                    │
+│     - "-mno-sched-prolog"                                                   │
+│     - "-mapcs"                                                              │
+│     - "-mabi=*"                                                             │
+│                                                                             │
+│ Diagnostics:                                                                │
+│   # 抑制一些不重要的警告                                                      │
+│   Suppress:                                                                 │
+│     - "pp_including_mainfile_in_preamble"                                   │
+│     - "-Wunused-variable"                                                   │
+│                                                                             │
+│ InlayHints:                                                                 │
+│   # 启用内联提示 (显示参数名、类型等)                                          │
+│   Enabled: true                                                             │
+│   ParameterNames: true                                                      │
+│   DeducedTypes: true                                                        │
+│                                                                             │
+│ Hover:                                                                      │
+│   ShowAKA: true  # 显示 typedef 的实际类型                                   │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+===============================================================================
+第四部分: VSCode/Cursor settings.json 配置 (可选)
+===============================================================================
+
+按 Ctrl+Shift+P，输入 "Preferences: Open Settings (JSON)"，添加:
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ {                                                                           │
+│   // clangd 配置                                                            │
+│   "clangd.path": "/usr/bin/clangd",  // clangd 路径，按实际情况修改           │
+│   "clangd.arguments": [                                                     │
+│     "--background-index",       // 后台建立索引                              │
+│     "--clang-tidy",            // 启用 clang-tidy 检查                      │
+│     "--completion-style=detailed",  // 详细的补全信息                        │
+│     "--header-insertion=iwyu", // 自动添加 include                          │
+│     "-j=4",                    // 并行索引线程数                             │
+│     "--pch-storage=memory"     // PCH 存储在内存                            │
+│   ],                                                                        │
+│   "clangd.fallbackFlags": [                                                 │
+│     "-std=gnu11"               // C 标准                                    │
+│   ],                                                                        │
+│                                                                             │
+│   // 禁用 Microsoft C/C++ 扩展的 IntelliSense (避免冲突)                      │
+│   "C_Cpp.intelliSenseEngine": "disabled",                                   │
+│                                                                             │
+│   // 文件关联                                                                │
+│   "files.associations": {                                                   │
+│     "*.h": "c",                                                             │
+│     "Kconfig*": "kconfig",                                                  │
+│     "Makefile*": "makefile"                                                 │
+│   }                                                                         │
+│ }                                                                           │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+===============================================================================
+第五部分: 本脚本使用方法
+===============================================================================
+
+用法:
+  ./gen_compile_commands.py                              # 仅驱动源码
+  ./gen_compile_commands.py --with-kernel                # 包含内核 (复用现有json)
+  ./gen_compile_commands.py --with-kernel --regenerate-kernel  # 强制重新生成内核json
+  ./gen_compile_commands.py --kernel-dir /path/to/kernel --with-kernel  # 指定其他内核
+  ./gen_compile_commands.py --help                       # 帮助
+
+示例 (使用其他内核):
+  # 拉取新内核后，只需指定路径即可
+  ./gen_compile_commands.py --kernel-dir ~/linux-5.10 --with-kernel
+
+===============================================================================
+第六部分: 前提条件 - 内核必须先编译过
+===============================================================================
+
+内核需要编译过才能生成 compile_commands.json (需要 .cmd 文件和 autoconf.h)
+
+ARM 架构内核编译示例:
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ cd /path/to/kernel                                                          │
+│                                                                             │
+│ # 设置交叉编译环境                                                           │
+│ export ARCH=arm                                                             │
+│ export CROSS_COMPILE=arm-none-linux-gnueabi-                                │
+│                                                                             │
+│ # 生成默认配置 (或使用厂商提供的 defconfig)                                   │
+│ make defconfig                                                              │
+│ # 或: make xxx_defconfig                                                    │
+│ # 或: make menuconfig  (手动配置)                                           │
+│                                                                             │
+│ # 编译内核 (会生成 .cmd 文件和 autoconf.h)                                   │
+│ make -j$(nproc)                                                             │
+│                                                                             │
+│ # 编译完成后即可运行本脚本                                                    │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+ARM64 架构:
+  export ARCH=arm64
+  export CROSS_COMPILE=aarch64-linux-gnu-
+
+x86_64 本机:
+  不需要设置 ARCH 和 CROSS_COMPILE
+
+===============================================================================
+第七部分: 常见问题排查
+===============================================================================
+
+1. clangd 无法找到头文件?
+   - 确保 compile_commands.json 已生成
+   - 检查 compile_commands.json 中的路径是否正确
+   - 重启 clangd: Ctrl+Shift+P -> "clangd: Restart language server"
+
+2. 很多语法错误?
+   - 创建 .clangd 文件，移除 clang 不支持的 GCC 选项
+   - 检查内核是否已编译 (需要 autoconf.h)
+
+3. F12 跳转不到内核函数定义?
+   - 使用 --with-kernel 选项重新生成
+   - 确保内核已编译
+
+4. 索引很慢?
+   - clangd 首次打开项目会建立索引，耐心等待
+   - 可以在 VSCode 状态栏查看索引进度
+   - 索引完成后会缓存，下次打开会很快
+
+5. 补全不准确?
+   - 确保 CONFIG_* 宏已正确提取 (查看脚本输出)
+   - 可能需要运行 --regenerate-kernel 重新生成
+
+===============================================================================
+"""
+
+import os
+import sys
+import json
+import re
+import argparse
+from pathlib import Path
+from typing import List, Dict, Set
+
+#=============================================================================
+# 配置
+#=============================================================================
+DEFAULT_CROSS_COMPILE = "arm-none-linux-gnueabi-"
+DEFAULT_KERNELDIR = "/home/sky/linux-4.14.139"
+DEFAULT_ARCH = "arm"
+
+#=============================================================================
+# 颜色输出
+#=============================================================================
+class Colors:
+    BLUE = '\033[0;34m'
+    GREEN = '\033[0;32m'
+    YELLOW = '\033[1;33m'
+    RED = '\033[0;31m'
+    NC = '\033[0m'
+
+def info(msg): print(f"{Colors.BLUE}[INFO]{Colors.NC} {msg}", file=sys.stderr)
+def success(msg): print(f"{Colors.GREEN}[OK]{Colors.NC} {msg}", file=sys.stderr)
+def warn(msg): print(f"{Colors.YELLOW}[WARN]{Colors.NC} {msg}", file=sys.stderr)
+def error(msg): print(f"{Colors.RED}[ERROR]{Colors.NC} {msg}", file=sys.stderr); sys.exit(1)
+
+#=============================================================================
+# 从 autoconf.h 提取所有 CONFIG_* 宏
+#=============================================================================
+def extract_config_defines(kerneldir: str) -> str:
+    """从 autoconf.h 提取所有 CONFIG_* 宏定义"""
+    autoconf_path = os.path.join(kerneldir, "include/generated/autoconf.h")
+    
+    if not os.path.exists(autoconf_path):
+        warn(f"autoconf.h 不存在: {autoconf_path}")
+        return ""
+    
+    defines = []
+    config_count = 0
+    
+    with open(autoconf_path, 'r') as f:
+        for line in f:
+            # 匹配 #define CONFIG_XXX 1 或 #define CONFIG_XXX_MODULE 1
+            match = re.match(r'^#define\s+(CONFIG_\w+)\s+(\d+|"[^"]*")', line)
+            if match:
+                name = match.group(1)
+                value = match.group(2)
+                if value == '1':
+                    defines.append(f"-D{name}")
+                else:
+                    defines.append(f"-D{name}={value}")
+                config_count += 1
+    
+    info(f"从 autoconf.h 提取了 {config_count} 个 CONFIG_* 宏")
+    return " ".join(defines)
+
+#=============================================================================
+# 为内核生成 compile_commands.json
+#=============================================================================
+def generate_kernel_compile_commands(kerneldir: str) -> str:
+    """为内核生成 compile_commands.json，返回生成的文件路径"""
+    kernel_json = os.path.join(kerneldir, "compile_commands.json")
+    
+    # 方法1: 尝试使用内核自带的脚本
+    kernel_script = os.path.join(kerneldir, "scripts/clang-tools/gen_compile_commands.py")
+    if os.path.exists(kernel_script):
+        info("使用内核自带脚本生成 compile_commands.json...")
+        import subprocess
+        try:
+            result = subprocess.run(
+                ["python3", kernel_script, "-d", kerneldir, "-o", kernel_json],
+                capture_output=True, text=True, timeout=300
+            )
+            if result.returncode == 0 and os.path.exists(kernel_json):
+                success(f"内核脚本生成成功: {kernel_json}")
+                return kernel_json
+            else:
+                warn(f"内核脚本执行失败: {result.stderr}")
+        except Exception as e:
+            warn(f"内核脚本执行异常: {e}")
+    
+    # 方法2: 从 .cmd 文件生成
+    info("从 .cmd 文件生成内核 compile_commands.json...")
+    entries = parse_kernel_cmd_files(kerneldir)
+    
+    if entries:
+        with open(kernel_json, 'w') as f:
+            json.dump(entries, f, indent=2)
+        success(f"从 .cmd 文件生成了 {len(entries)} 个条目")
+        return kernel_json
+    
+    return ""
+
+def parse_kernel_cmd_files(kerneldir: str) -> List[Dict]:
+    """从 .cmd 文件解析编译命令"""
+    entries = []
+    cmd_files = []
+    
+    info("扫描 .cmd 文件...")
+    for root, dirs, files in os.walk(kerneldir):
+        # 跳过一些目录
+        dirs[:] = [d for d in dirs if d not in ['.git', 'Documentation', 'tools', 'samples', 'scripts']]
+        for f in files:
+            if f.endswith('.o.cmd'):
+                cmd_files.append(os.path.join(root, f))
+    
+    info(f"找到 {len(cmd_files)} 个 .cmd 文件，正在解析...")
+    
+    for i, cmd_file in enumerate(cmd_files):
+        if i % 500 == 0 and i > 0:
+            info(f"  已解析 {i}/{len(cmd_files)}...")
+        
+        try:
+            with open(cmd_file, 'r') as f:
+                content = f.read()
+            
+            # 解析 cmd_xxx := gcc ... -c -o xxx.o xxx.c
+            match = re.search(r'cmd_\S+\s*:=\s*(.+)', content)
+            if match:
+                cmd = match.group(1).strip()
+                # 提取源文件 (在命令末尾，格式: ... xxx.c)
+                # 内核格式是: gcc ... -c -o xxx.o xxx.c
+                src_match = re.search(r'\s(\S+\.c)\s*$', cmd)
+                if src_match:
+                    src_file = src_match.group(1)
+                    entries.append({
+                        "directory": kerneldir,
+                        "command": cmd,
+                        "file": src_file
+                    })
+        except Exception as e:
+            pass
+    
+    return entries
+
+#=============================================================================
+# 扫描内核已编译的文件
+#=============================================================================
+def scan_kernel_compiled_files(kerneldir: str, auto_generate: bool = True, 
+                                force_regenerate: bool = False) -> List[Dict]:
+    """扫描内核中所有已编译的 .c 文件"""
+    kernel_json = os.path.join(kerneldir, "compile_commands.json")
+    
+    # 强制重新生成
+    if force_regenerate and os.path.exists(kernel_json):
+        info(f"删除旧的内核 compile_commands.json...")
+        os.remove(kernel_json)
+    
+    # 检查是否存在
+    if os.path.exists(kernel_json):
+        info(f"读取内核 compile_commands.json...")
+        with open(kernel_json, 'r') as f:
+            try:
+                kernel_entries = json.load(f)
+                info(f"内核 compile_commands.json 包含 {len(kernel_entries)} 个条目")
+                return kernel_entries
+            except json.JSONDecodeError as e:
+                warn(f"解析内核 compile_commands.json 失败: {e}")
+    
+    # 不存在，尝试自动生成
+    if auto_generate:
+        warn(f"内核目录没有 compile_commands.json，尝试自动生成...")
+        generated = generate_kernel_compile_commands(kerneldir)
+        if generated and os.path.exists(generated):
+            with open(generated, 'r') as f:
+                return json.load(f)
+    
+    # 最后尝试直接从 .cmd 文件解析
+    return parse_kernel_cmd_files(kerneldir)
+
+#=============================================================================
+# 修复内核编译命令中的路径
+#=============================================================================
+def fix_kernel_entry(entry: Dict, kerneldir: str, config_defines: str) -> Dict:
+    """修复内核编译命令，确保路径正确"""
+    cmd = entry.get("command", "")
+    directory = entry.get("directory", kerneldir)
+    src_file = entry.get("file", "")
+    
+    # 确保目录是绝对路径
+    if not os.path.isabs(directory):
+        directory = os.path.join(kerneldir, directory)
+    
+    # 修复 -include 路径 (把相对路径改为绝对路径)
+    cmd = re.sub(
+        r'-include\s+\./include/linux/kconfig\.h',
+        f'-include {kerneldir}/include/linux/kconfig.h',
+        cmd
+    )
+    
+    # 修复 -I 路径
+    cmd = re.sub(r'-I\./', f'-I{kerneldir}/', cmd)
+    cmd = re.sub(r' -I(\./)', f' -I{kerneldir}/', cmd)
+    
+    # 如果命令中没有 -include kconfig.h，添加它
+    if '-include' not in cmd and config_defines:
+        # 在 -c 之前添加
+        cmd = re.sub(r'\s+-c\s+', f' -include {kerneldir}/include/linux/kconfig.h -c ', cmd)
+    
+    # 确保源文件路径正确
+    if not os.path.isabs(src_file):
+        # 检查是相对于 directory 还是 kerneldir
+        if os.path.exists(os.path.join(directory, src_file)):
+            pass  # 保持相对路径
+        elif os.path.exists(os.path.join(kerneldir, src_file)):
+            src_file = os.path.join(kerneldir, src_file)
+    
+    return {
+        "directory": directory,
+        "command": cmd,
+        "file": src_file
+    }
+
+#=============================================================================
+# 生成驱动编译命令
+#=============================================================================
+def generate_driver_entries(project_dir: str, kerneldir: str, arch: str, 
+                           cross_compile: str, config_defines: str) -> List[Dict]:
+    """生成驱动源文件的编译命令"""
+    entries = []
+    gcc = f"{cross_compile}gcc"
+    
+    # 基础定义
+    defines = f"-D__KERNEL__ -DMODULE {config_defines}"
+    
+    # 包含路径
+    includes = [
+        f"-include {kerneldir}/include/linux/kconfig.h",
+        f"-I{kerneldir}/include",
+        f"-I{kerneldir}/include/generated",
+        f"-I{kerneldir}/arch/{arch}/include",
+        f"-I{kerneldir}/arch/{arch}/include/generated",
+        f"-I{kerneldir}/arch/{arch}/include/uapi",
+        f"-I{kerneldir}/arch/{arch}/include/generated/uapi",
+        f"-I{kerneldir}/include/uapi",
+        f"-I{kerneldir}/include/generated/uapi",
+        f"-I{project_dir}",
+        f"-I{project_dir}/include",
+        f"-I{project_dir}/uapi",
+    ]
+    includes_str = " ".join(includes)
+    
+    # 扫描 .c 文件
+    exclude_dirs = {'tests', 'examples', 'unused', '.git', '__pycache__'}
+    
+    for root, dirs, files in os.walk(project_dir):
+        # 排除目录
+        dirs[:] = [d for d in dirs if d not in exclude_dirs]
+        
+        for f in files:
+            if f.endswith('.c'):
+                full_path = os.path.join(root, f)
+                rel_path = os.path.relpath(full_path, project_dir)
+                
+                cmd = f"{gcc} {defines} {includes_str} -c {rel_path}"
+                entries.append({
+                    "directory": project_dir,
+                    "command": cmd,
+                    "file": rel_path
+                })
+    
+    return entries
+
+#=============================================================================
+# 主函数
+#=============================================================================
+def print_kernel_build_help():
+    """打印内核编译帮助"""
+    help_text = """
+前提条件: 内核需要编译过才能生成 compile_commands.json
+
+ARM 架构内核编译示例:
+  cd /path/to/kernel
+  export ARCH=arm
+  export CROSS_COMPILE=arm-none-linux-gnueabi-
+  make defconfig           # 或 make xxx_defconfig
+  make -j$(nproc)          # 编译内核
+
+ARM64 架构:
+  export ARCH=arm64
+  export CROSS_COMPILE=aarch64-linux-gnu-
+  make defconfig && make -j$(nproc)
+
+x86_64 本机:
+  make defconfig && make -j$(nproc)
+"""
+    print(help_text)
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='生成 compile_commands.json (用于IDE代码智能)',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+================================================================================
+使用示例 (每个参数)
+================================================================================
+
+【基本使用】
+  %(prog)s                              # 仅驱动源码 (最快，推荐日常使用)
+  %(prog)s --help                       # 显示帮助信息
+
+【--with-kernel】包含内核源码，支持 F12 跳转到内核函数定义
+  %(prog)s --with-kernel                # 包含内核 (首次会较慢，建立索引)
+
+【--regenerate-kernel】强制重新生成内核的 compile_commands.json
+  %(prog)s --with-kernel --regenerate-kernel
+                                        # 当内核更新/重新编译后使用
+
+【--kernel-dir】指定其他内核目录 (必须已编译过)
+  %(prog)s --kernel-dir ~/linux-5.10 --with-kernel
+                                        # 使用 ~/linux-5.10 内核
+  %(prog)s --kernel-dir /opt/kernel/linux-4.19 --with-kernel
+                                        # 使用 /opt/kernel/linux-4.19 内核
+
+【--cross-compile】指定交叉编译器前缀
+  %(prog)s --cross-compile arm-linux-gnueabihf-
+                                        # 使用 arm-linux-gnueabihf-gcc
+  %(prog)s --cross-compile aarch64-linux-gnu- --arch arm64
+                                        # ARM64 架构
+
+【--arch】指定目标架构
+  %(prog)s --arch arm                   # ARM 32位 (默认)
+  %(prog)s --arch arm64 --cross-compile aarch64-linux-gnu-
+                                        # ARM64 64位
+  %(prog)s --arch x86                   # x86 架构
+
+【组合使用】
+  %(prog)s --with-kernel --regenerate-kernel --kernel-dir ~/my-kernel
+                                        # 完整重建，使用自定义内核
+  %(prog)s --arch arm64 --cross-compile aarch64-linux-gnu- --with-kernel
+                                        # ARM64 架构，包含内核
+
+================================================================================
+前提条件
+================================================================================
+
+内核需要编译过才能生成 compile_commands.json (需要 .cmd 文件和 autoconf.h)
+
+【ARM 内核编译示例】
+  cd /path/to/kernel
+  export ARCH=arm
+  export CROSS_COMPILE=arm-none-linux-gnueabi-
+  make defconfig && make -j$(nproc)
+
+【ARM64 内核编译示例】
+  cd /path/to/kernel
+  export ARCH=arm64
+  export CROSS_COMPILE=aarch64-linux-gnu-
+  make defconfig && make -j$(nproc)
+
+【x86_64 本机编译】
+  cd /path/to/kernel
+  make defconfig && make -j$(nproc)
+
+================================================================================
+常见问题
+================================================================================
+
+Q: clangd 无法跳转到内核函数?
+A: 使用 --with-kernel 选项: %(prog)s --with-kernel
+
+Q: 内核更新后索引不准确?
+A: 强制重新生成: %(prog)s --with-kernel --regenerate-kernel
+
+Q: 使用不同的内核版本?
+A: 指定内核目录: %(prog)s --kernel-dir /path/to/kernel --with-kernel
+
+Q: 编译命令报错 "autoconf.h 不存在"?
+A: 内核需要先编译一次，生成 autoconf.h 文件
+"""
+    )
+    parser.add_argument('--with-kernel', action='store_true', 
+                        help='包含内核源码的编译命令 (F12跳转到内核实现)')
+    parser.add_argument('--regenerate-kernel', action='store_true',
+                        help='强制重新生成内核的 compile_commands.json (删除旧文件)')
+    parser.add_argument('--kernel-dir', default=DEFAULT_KERNELDIR,
+                        help=f'内核源码目录 (默认: {DEFAULT_KERNELDIR})')
+    parser.add_argument('--cross-compile', default=DEFAULT_CROSS_COMPILE,
+                        help=f'交叉编译器前缀 (默认: {DEFAULT_CROSS_COMPILE})')
+    parser.add_argument('--arch', default=DEFAULT_ARCH,
+                        help=f'目标架构 (默认: {DEFAULT_ARCH})')
+    args = parser.parse_args()
+    
+    # 项目目录
+    project_dir = os.path.dirname(os.path.abspath(__file__))
+    output_file = os.path.join(project_dir, "compile_commands.json")
+    
+    print("=" * 50, file=sys.stderr)
+    print(" compile_commands.json 生成器 (Python版)", file=sys.stderr)
+    print("=" * 50, file=sys.stderr)
+    print(file=sys.stderr)
+    
+    info("配置信息:")
+    print(f"  项目目录:     {project_dir}", file=sys.stderr)
+    print(f"  内核目录:     {args.kernel_dir}", file=sys.stderr)
+    print(f"  交叉编译器:   {args.cross_compile}gcc", file=sys.stderr)
+    print(f"  包含内核:     {args.with_kernel}", file=sys.stderr)
+    print(file=sys.stderr)
+    
+    # 检查内核目录
+    if not os.path.isdir(args.kernel_dir):
+        error(f"内核目录不存在: {args.kernel_dir}")
+    
+    # 提取所有 CONFIG_* 宏
+    config_defines = extract_config_defines(args.kernel_dir)
+    
+    # 生成驱动编译命令
+    info("扫描驱动源文件...")
+    driver_entries = generate_driver_entries(
+        project_dir, args.kernel_dir, args.arch,
+        args.cross_compile, config_defines
+    )
+    success(f"找到 {len(driver_entries)} 个驱动源文件")
+    
+    all_entries = driver_entries
+    
+    # 包含内核源码
+    if args.with_kernel:
+        info("处理内核源码...")
+        kernel_entries = scan_kernel_compiled_files(
+            args.kernel_dir, 
+            auto_generate=True,
+            force_regenerate=args.regenerate_kernel
+        )
+        
+        # 修复内核条目的路径
+        info("修复内核编译命令路径...")
+        fixed_entries = []
+        for entry in kernel_entries:
+            fixed = fix_kernel_entry(entry, args.kernel_dir, config_defines)
+            fixed_entries.append(fixed)
+        
+        all_entries.extend(fixed_entries)
+        success(f"添加了 {len(fixed_entries)} 个内核编译命令")
+    
+    # 写入 JSON
+    info(f"写入 {output_file}...")
+    with open(output_file, 'w') as f:
+        json.dump(all_entries, f, indent=2)
+    
+    # 统计
+    file_size = os.path.getsize(output_file)
+    size_str = f"{file_size / 1024 / 1024:.1f}M" if file_size > 1024*1024 else f"{file_size / 1024:.0f}K"
+    
+    print(file=sys.stderr)
+    success("生成完成!")
+    print(f"  文件: {output_file}", file=sys.stderr)
+    print(f"  条目: {len(all_entries)}", file=sys.stderr)
+    print(f"  大小: {size_str}", file=sys.stderr)
+    print(file=sys.stderr)
+    
+    if not args.with_kernel:
+        print("提示: 如果需要内核源码的代码补全，运行:", file=sys.stderr)
+        print(f"  {sys.argv[0]} --with-kernel", file=sys.stderr)
+        print(file=sys.stderr)
+
+if __name__ == "__main__":
+    main()
+

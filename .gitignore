@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+*.egg-info/
+dist/
+build/
+
+# 编译命令数据库（测试生成的）
+compile_commands.json
+.clangd/
+.cache/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.project
+.pydevproject
+.settings/
+
+# OS
+.DS_Store
+Thumbs.db
+*.bak
+
+# 临时文件
+*.log
+*.tmp
+
+# 测试文件
+test_output/
+*.test
+
+# GitHub Pages
+_site/
+.jekyll-cache/
+

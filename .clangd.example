@@ -1,0 +1,29 @@
+CompileFlags:
+  Add:
+    # 忽略一些 GCC 特有的警告和编译选项（clang 不支持）
+    - "-Wno-unknown-warning-option"
+    - "-Wno-unused-command-line-argument"
+  Remove:
+    # 移除 clang 不支持的 GCC 特有选项
+    - "-mno-thumb-interwork"
+    - "-fno-allow-store-data-races"
+    - "-fconserve-stack"
+    - "-mno-sched-prolog"
+    - "-mapcs"
+    - "-mabi=*"
+
+Diagnostics:
+  # 抑制一些不重要的警告
+  Suppress:
+    - "pp_including_mainfile_in_preamble"
+    - "-Wunused-variable"
+
+InlayHints:
+  # 启用内联提示（显示参数名、类型等）
+  Enabled: true
+  ParameterNames: true
+  DeducedTypes: true
+
+Hover:
+  ShowAKA: true  # 显示 typedef 的实际类型
+
