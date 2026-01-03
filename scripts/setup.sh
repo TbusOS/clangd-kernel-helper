@@ -5,6 +5,7 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 BLUE='\033[0;34m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -46,9 +47,9 @@ else
 fi
 
 # Create .clangd config if it doesn't exist
-if [ ! -f "$SCRIPT_DIR/.clangd" ]; then
+if [ ! -f "$PROJECT_ROOT/.clangd" ]; then
     info "Creating .clangd configuration file..."
-    cp "$SCRIPT_DIR/.clangd.example" "$SCRIPT_DIR/.clangd"
+    cp "$PROJECT_ROOT/examples/.clangd.example" "$PROJECT_ROOT/.clangd"
     success "Created .clangd from template"
 else
     info ".clangd already exists, skipping..."
@@ -56,7 +57,7 @@ fi
 
 # Make script executable
 info "Making clangd-kernel-helper executable..."
-chmod +x "$SCRIPT_DIR/clangd-kernel-helper"
+chmod +x "$PROJECT_ROOT/clangd-kernel-helper"
 success "Done"
 
 echo

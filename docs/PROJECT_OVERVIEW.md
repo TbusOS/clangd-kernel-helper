@@ -14,7 +14,7 @@ clangd-kernel-helper/
 ├── SECURITY.md                      # Security policy
 ├── LICENSE                          # GPL-2.0 License
 ├── .gitignore                       # Git ignore rules
-├── .clangd.example                  # clangd config template
+├── examples/.clangd.example                  # clangd config template
 ├── .markdownlint.json              # Markdown linting config
 └── .github/
     ├── ISSUE_TEMPLATE/
