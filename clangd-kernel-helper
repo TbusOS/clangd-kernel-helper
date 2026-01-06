@@ -140,15 +140,15 @@ macOS (Homebrew):
 ===============================================================================
 
 用法:
-  ./gen_compile_commands.py                              # 仅驱动源码
-  ./gen_compile_commands.py --with-kernel                # 包含内核 (复用现有json)
-  ./gen_compile_commands.py --with-kernel --regenerate-kernel  # 强制重新生成内核json
-  ./gen_compile_commands.py --kernel-dir /path/to/kernel --with-kernel  # 指定其他内核
-  ./gen_compile_commands.py --help                       # 帮助
+  ./clangd-kernel-helper                              # 仅驱动源码
+  ./clangd-kernel-helper --with-kernel                # 包含内核 (复用现有json)
+  ./clangd-kernel-helper --with-kernel --regenerate-kernel  # 强制重新生成内核json
+  ./clangd-kernel-helper --kernel-dir /path/to/kernel --with-kernel  # 指定其他内核
+  ./clangd-kernel-helper --help                       # 帮助
 
 示例 (使用其他内核):
   # 拉取新内核后，只需指定路径即可
-  ./gen_compile_commands.py --kernel-dir ~/linux-5.10 --with-kernel
+  ./clangd-kernel-helper --kernel-dir ~/linux-5.10 --with-kernel
 
 ===============================================================================
 第六部分: 前提条件 - 内核必须先编译过
@@ -429,6 +429,95 @@ def fix_kernel_entry(entry: Dict, kerneldir: str, config_defines: str) -> Dict:
     }
 
 #=============================================================================
+# 从源代码分析需要的 include 目录
+#=============================================================================
+def analyze_include_paths(project_dir: str) -> List[str]:
+    """
+    通过分析源代码中的 #include 语句，自动推断需要的 -I 路径。
+    
+    原理：
+    1. 扫描所有 .c 文件中的 #include "xxx" 语句
+    2. 提取相对路径（如 "include/xxx.h"）
+    3. 在项目中查找对应的实际文件位置
+    4. 反推出需要的 -I 路径
+    
+    例如：
+    - 代码: #include "include/charge_dock_dev.h"
+    - 文件: src/services/motor_ops.c
+    - 实际: src/include/charge_dock_dev.h
+    - 推断: 需要 -I.../src 才能让 "include/xxx.h" 找到 src/include/xxx.h
+    """
+    include_dirs = set()
+    exclude_dirs = {'tests', 'examples', 'unused', '.git', '__pycache__', 'docs'}
+    
+    # 第一步：收集所有头文件的实际位置
+    header_files = {}  # {文件名: [路径列表]}
+    for root, dirs, files in os.walk(project_dir):
+        dirs[:] = [d for d in dirs if d not in exclude_dirs]
+        for f in files:
+            if f.endswith('.h'):
+                if f not in header_files:
+                    header_files[f] = []
+                header_files[f].append(os.path.join(root, f))
+    
+    # 第二步：扫描所有 .c 文件中的 #include 语句
+    include_patterns = set()  # 收集到的 include 路径模式
+    for root, dirs, files in os.walk(project_dir):
+        dirs[:] = [d for d in dirs if d not in exclude_dirs]
+        for f in files:
+            if f.endswith('.c'):
+                c_file = os.path.join(root, f)
+                try:
+                    with open(c_file, 'r', encoding='utf-8', errors='ignore') as fp:
+                        for line in fp:
+                            # 匹配 #include "xxx" 格式
+                            match = re.search(r'#include\s+"([^"]+)"', line)
+                            if match:
+                                include_path = match.group(1)
+                                include_patterns.add(include_path)
+                except Exception:
+                    pass
+    
+    # 第三步：为每个 include 路径找到对应的实际文件，反推 -I 路径
+    for include_pattern in include_patterns:
+        # 提取文件名（最后一部分）
+        header_name = os.path.basename(include_pattern)
+        
+        if header_name in header_files:
+            # 找到所有可能的实际文件位置
+            for actual_path in header_files[header_name]:
+                # 检查 include_pattern 是否匹配实际路径
+                # 例如: include_pattern = "include/charge_dock_dev.h"
+                #      actual_path = ".../src/include/charge_dock_dev.h"
+                #      需要 -I.../src
+                
+                # 计算相对路径
+                rel_path = os.path.relpath(actual_path, project_dir)
+                
+                # 如果 include_pattern 是 "include/xxx.h"，实际路径是 "src/include/xxx.h"
+                # 那么需要添加 -I.../src
+                if include_pattern.startswith('include/'):
+                    # 找到包含 "include/" 目录的父目录
+                    parts = rel_path.split(os.sep)
+                    if 'include' in parts:
+                        idx = parts.index('include')
+                        if idx > 0:
+                            # 取 include 之前的路径
+                            parent_path = os.path.join(project_dir, *parts[:idx])
+                            include_dirs.add(parent_path)
+                else:
+                    # 其他情况：直接添加头文件所在目录
+                    header_dir = os.path.dirname(actual_path)
+                    include_dirs.add(header_dir)
+    
+    # 第四步：也添加所有包含头文件的目录（兜底）
+    for header_paths in header_files.values():
+        for header_path in header_paths:
+            include_dirs.add(os.path.dirname(header_path))
+    
+    return sorted(include_dirs)
+
+#=============================================================================
 # 生成驱动编译命令
 #=============================================================================
 def generate_driver_entries(project_dir: str, kerneldir: str, arch: str, 
@@ -440,7 +529,14 @@ def generate_driver_entries(project_dir: str, kerneldir: str, arch: str,
     # 基础定义
     defines = f"-D__KERNEL__ -DMODULE {config_defines}"
     
-    # 包含路径
+    # 从源代码分析需要的 include 目录
+    project_include_dirs = analyze_include_paths(project_dir)
+    info(f"从源代码分析出 {len(project_include_dirs)} 个 include 目录")
+    for d in project_include_dirs:
+        rel_d = os.path.relpath(d, project_dir)
+        print(f"    {rel_d}/", file=sys.stderr)
+    
+    # 包含路径: 内核头文件 + 项目头文件
     includes = [
         f"-include {kerneldir}/include/linux/kconfig.h",
         f"-I{kerneldir}/include",
@@ -452,9 +548,11 @@ def generate_driver_entries(project_dir: str, kerneldir: str, arch: str,
         f"-I{kerneldir}/include/uapi",
         f"-I{kerneldir}/include/generated/uapi",
         f"-I{project_dir}",
-        f"-I{project_dir}/include",
-        f"-I{project_dir}/uapi",
     ]
+    # 添加自动发现的 include 目录
+    for inc_dir in project_include_dirs:
+        includes.append(f"-I{inc_dir}")
+    
     includes_str = " ".join(includes)
     
     # 扫描 .c 文件
